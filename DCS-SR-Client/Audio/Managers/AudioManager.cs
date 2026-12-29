@@ -624,7 +624,7 @@ public class AudioManager : IHandle<SRClientUpdateMessage>, ITransmissionFrameSi
         {
             foreach (var radio in radioMixers)
             {
-                radio.Advance(duration);
+                radio.EndTick();
             }
         }
     }

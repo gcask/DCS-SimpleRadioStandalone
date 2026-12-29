@@ -153,27 +153,28 @@ public sealed class RadioMixingProvider : ISampleProvider, ITransmissionFrameSin
         // Read effects.
         buffer = buffer.Slice(ReadEffects(buffer));
 
+        // A start tone comes before the voice, also if it is longer than this buffer.
+        buffer = buffer.Slice(_toneProvider.Read(MemoryMarshal.AsBytes(buffer)) / sizeof(float));
+
         // Read any available audio that we have queued up.
         buffer = buffer.Slice(ReadMixBuffer(buffer));
 
-        // Are we starved? Rehydrate.
-        if (!buffer.IsEmpty)
+        // Are we starved? Rehydrate, one tick at a time: those that waited for a tone follow each other.
+        while (!buffer.IsEmpty)
         {
             // Process *at least* the desired amount, but don't overshoot too much.
             // Update sources by queueing incoming audio.
             var ky58Tone = false;
             var longestSegmentLength = 0;
 
-            var desiredSampleCount = buffer.Length;
-            List<TransmissionFrame> segmentsToProcess = new(segments.Count);
-            while (segments.TryDequeue(out var segment))
+            var hasIncomingAudio = _waiting.TryDequeue(out var segmentsToProcess);
+            foreach (var segment in segmentsToProcess ?? [])
             {
                 longestSegmentLength = Math.Max(longestSegmentLength, segment.Audio.Length);
 
-                var receivedFrom = segment.Receiver.Decryptable ? segment.Guid : Guid.Empty;
                 if (segment.Receiver.Decryptable)
                 {
-                    ky58Tone = segment.Receiver.HasEncryption;
+                    ky58Tone |= segment.Receiver.HasEncryption;
 
                     if (!segment.Receiver.IsSecondary)
                     {
@@ -186,88 +187,84 @@ public sealed class RadioMixingProvider : ISampleProvider, ITransmissionFrameSin
                         ClientStateSingleton.Instance.DcsPlayerRadioInfo.radios[radioId].ReceivedSecondaryFrom = segment.Guid;
                     }
                 }
-
-                segmentsToProcess.Add(segment);
             }
 
-            var hasIncomingAudio = segmentsToProcess.Count > 0;
-
             // #FIXME: Should copy into mixBuffer, and use that throughout as our primary mixdown here.
-            _toneProvider.Update(hasIncomingAudio || availableInBuffer > 0, ky58Tone, lastModulation);
+            _toneProvider.Update(hasIncomingAudio, ky58Tone, radioId == 0 ? Modulation.INTERCOM : lastModulation);
             buffer = buffer.Slice(_toneProvider.Read(MemoryMarshal.AsBytes(buffer)) / sizeof(float));
 
+            if (!hasIncomingAudio) break;
+
             // Queue new audio (if any).
-            if (hasIncomingAudio)
+            try
             {
-                try
+                // Need to be able to hold whatever is left over + incoming audio.
+                var totalSize = availableInBuffer + longestSegmentLength;
+                if (mixBuffer == null || mixBuffer.Length < totalSize)
                 {
-                    // Need to be able to hold whatever is left over + incoming audio.
-                    var totalSize = availableInBuffer + longestSegmentLength;
-                    if (mixBuffer == null || mixBuffer.Length < totalSize)
+                    Array.Resize(ref mixBuffer, totalSize);
+                }
+
+                var targetSpan = mixBuffer.AsSpan(availableInBuffer, longestSegmentLength);
+                targetSpan.Clear();
+                var duration = Constants.SamplesToTimeSpan(longestSegmentLength, WaveFormat.SampleRate);
+
+                using var ambientNoiseBuffer = new PooledArray<float>(longestSegmentLength);
+                using var selfNoiseBuffer = new PooledArray<float>(longestSegmentLength);
+                
+                if (Radio != null && Radio.modulation.IsTransmittable())
+                {
+                    if (AmbientNoiseProvider != null && Radio.modulation.IsAnalog() && double.IsFinite(Radio.freq) && Radio.freq >= 100_000 /*100kHz*/)
                     {
-                        Array.Resize(ref mixBuffer, totalSize);
-                    }
-
-                    var targetSpan = mixBuffer.AsSpan(availableInBuffer, longestSegmentLength);
-                    targetSpan.Clear();
-
-                    using var ambientNoiseBuffer = new PooledArray<float>(longestSegmentLength);
-                    using var selfNoiseBuffer = new PooledArray<float>(longestSegmentLength);
-                    
-                    if (Radio != null && Radio.modulation.IsTransmittable())
-                    {
-                        if (AmbientNoiseProvider != null && Radio.modulation.IsAnalog() && double.IsFinite(Radio.freq) && Radio.freq >= 100_000 /*100kHz*/)
-                        {
-                            ambientNoiseBuffer.Length = AmbientNoiseProvider.Read(ambientNoiseBuffer.Span, Radio.freq);
-                        }
-                        else
-                        {
-                            ambientNoiseBuffer.Length = 0;
-                        }
-
-                        if (SelfNoiseProvider != null && !Radio.modulation.IsDigital())
-                        {
-                            selfNoiseBuffer.Length = SelfNoiseProvider.Read(selfNoiseBuffer.Span, Radio.freq);
-                        }
-                        else
-                        {
-                            selfNoiseBuffer.Length = 0;
-                        }
+                        AmbientNoiseProvider.Advance(duration);
+                        ambientNoiseBuffer.Length = AmbientNoiseProvider.Read(ambientNoiseBuffer.Span, Radio.freq);
                     }
                     else
                     {
                         ambientNoiseBuffer.Length = 0;
+                    }
+
+                    if (SelfNoiseProvider != null && !Radio.modulation.IsDigital())
+                    {
+                        SelfNoiseProvider.Advance(duration);
+                        selfNoiseBuffer.Length = SelfNoiseProvider.Read(selfNoiseBuffer.Span, Radio.freq);
+                    }
+                    else
+                    {
                         selfNoiseBuffer.Length = 0;
                     }
-
-                    pipeline.ProcessSegments(targetSpan, segmentsToProcess, ambientNoiseBuffer.Span, selfNoiseBuffer.Span, Radio?.model);
-
-                    //now clip all mixing
-                    AudioManipulationHelper.ClipArray(targetSpan);
-                    availableInBuffer += targetSpan.Length;
-
-                    // Drain newly queued audio.
-                    buffer = buffer.Slice(ReadMixBuffer(buffer));
-
-                    recorderTap.Record(radioId, Radio?.model, segmentsToProcess, ambientNoiseBuffer.Span, selfNoiseBuffer.Span);
                 }
-                catch (Exception e)
+                else
                 {
-                    logger.Error(e, "Error mixing segments");
+                    ambientNoiseBuffer.Length = 0;
+                    selfNoiseBuffer.Length = 0;
                 }
-                finally
+
+                pipeline.ProcessSegments(targetSpan, segmentsToProcess, ambientNoiseBuffer.Span, selfNoiseBuffer.Span, Radio?.model);
+
+                //now clip all mixing
+                AudioManipulationHelper.ClipArray(targetSpan);
+                availableInBuffer += targetSpan.Length;
+
+                // Drain newly queued audio.
+                buffer = buffer.Slice(ReadMixBuffer(buffer));
+
+                recorderTap.Record(radioId, Radio?.model, segmentsToProcess, ambientNoiseBuffer.Span, selfNoiseBuffer.Span);
+            }
+            catch (Exception e)
+            {
+                logger.Error(e, "Error mixing segments");
+            }
+            finally
+            {
+                foreach (var segment in segmentsToProcess)
                 {
-                    foreach (var segment in segmentsToProcess)
+                    using (segment)
                     {
-                        using (segment)
-                        {
-                            // Dispose it.
-                        }
+                        // Dispose it.
                     }
-                    segmentsToProcess.Clear();
-
-                    
                 }
+                segmentsToProcess.Clear();
             }
         }
 
@@ -374,12 +371,25 @@ public sealed class RadioMixingProvider : ISampleProvider, ITransmissionFrameSin
             effectsBuffer.AddSamples(MemoryMarshal.AsBytes(effect.AudioEffectFloat));
         }
     }
-    private Queue<TransmissionFrame> segments = new();
+    // What came in the same tick belongs together. Several of these wait while a tone plays.
+    private readonly Queue<List<TransmissionFrame>> _waiting = new();
+    private List<TransmissionFrame> _arriving = [];
     private bool disposedValue;
 
     public void AddTransmissionFrame(TransmissionFrame frame)
     {
-        segments.Enqueue(frame);
+        _arriving.Add(frame);
+    }
+
+    /// <summary>
+    ///     Every client has passed on what it has for now
+    /// </summary>
+    internal void EndTick()
+    {
+        if (_arriving.Count == 0) return;
+
+        _waiting.Enqueue(_arriving);
+        _arriving = [];
     }
 
     private void Dispose(bool disposing)
@@ -388,12 +398,10 @@ public sealed class RadioMixingProvider : ISampleProvider, ITransmissionFrameSin
         {
             if (disposing)
             {
-                while (segments.TryDequeue(out var frame))
+                EndTick();
+                while (_waiting.TryDequeue(out var frames))
                 {
-                    using (frame)
-                    {
-                        // dispose.
-                    }
+                    foreach (var frame in frames) frame.Dispose();
                 }
 
                 pipeline.Dispose();
@@ -409,11 +417,5 @@ public sealed class RadioMixingProvider : ISampleProvider, ITransmissionFrameSin
         // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
         Dispose(disposing: true);
         GC.SuppressFinalize(this);
-    }
-
-    internal void Advance(TimeSpan duration)
-    {
-        SelfNoiseProvider?.Advance(duration);
-        AmbientNoiseProvider?.Advance(duration);
     }
 }
