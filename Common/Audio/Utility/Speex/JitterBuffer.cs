@@ -215,7 +215,8 @@ namespace Ciribob.DCS.SimpleRadio.Standalone.Common.Audio.Utility.Speex
         public JitterBuffer(int step_size)
         {
             delay_step = step_size;
-            concealment_size = step_size;
+            // Sound devices ask for less than a packet at a time: with whole packets, 10 ms would round down to nothing.
+            concealment_size = 1;
             MaxLateRate = 4;
             Reset();
         }
@@ -349,6 +350,37 @@ namespace Ciribob.DCS.SimpleRadio.Standalone.Common.Audio.Utility.Speex
                 packets[i] = packet;
                 arrival[i] = reset_state || late ? 0 : next_stop;
             }
+        }
+
+        /// <summary>
+        /// What is missing before the next packet. Null if there is no packet that can still be played.
+        /// </summary>
+        public long? Gap
+        {
+            get
+            {
+                long? gap = null;
+                foreach (var packet in packets)
+                {
+                    if (packet != null && (reset_state || packet.timestamp + packet.span > pointer_timestamp))
+                    {
+                        if (reset_state) return 0;
+
+                        var ahead = Math.Max(0, packet.timestamp - pointer_timestamp);
+                        if (gap == null || ahead < gap) gap = ahead;
+                    }
+                }
+
+                return gap;
+            }
+        }
+
+        /// <summary>
+        /// Goes on later, without what is missing.
+        /// </summary>
+        public void Skip(long span)
+        {
+            pointer_timestamp += span;
         }
 
         /// <summary>

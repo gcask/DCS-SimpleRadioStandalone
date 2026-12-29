@@ -1,5 +1,7 @@
 using System;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Ciribob.DCS.SimpleRadio.Standalone.Common;
 using Ciribob.DCS.SimpleRadio.Standalone.Common.Audio.Models;
 using Ciribob.DCS.SimpleRadio.Standalone.Common.Audio.Opus;
@@ -141,6 +143,79 @@ public class JitterBufferProviderInterfaceTests
         using var fourth = provider.Read(FrameDuration);
         Assert.AreEqual(FrameSamples, fourth.Voice.Length);
         Assert.AreEqual(fourthGuid, fourth.Descriptor.Guid);
+    }
+
+    // Most sound devices ask for 10 ms at a time, a quarter of a packet.
+    [TestMethod]
+    [DataRow(10)]
+    [DataRow(40)]
+    public void Read_ALostPacketOnlyCostsItself(int readMs)
+    {
+        var encoded = EncodeFrame();
+        using var provider = new JitterBufferProviderInterface(Constants.OutputWaveFormat);
+        var packet = 0;
+        var silent = 0;
+        for (var time = 0; time < 2000; time += readMs)
+        {
+            if (time % 40 == 0 && ++packet != 20) provider.AddSamples(CreateAudio((ulong)packet, Guid.NewGuid(), encoded));
+
+            using var frame = provider.Read(TimeSpan.FromMilliseconds(readMs));
+            if (frame.Voice.Length == 0 || frame.Voice.Span.ToArray().Max(Math.Abs) < 0.005f) silent += readMs;
+        }
+
+        Assert.IsLessThanOrEqualTo(40, silent);
+    }
+
+    [TestMethod]
+    public void Read_AJumpInThePacketNumbersIsSkipped()
+    {
+        var encoded = EncodeFrame();
+        using var provider = new JitterBufferProviderInterface(Constants.OutputWaveFormat);
+        provider.AddSamples(CreateAudio(1, Guid.NewGuid(), encoded));
+        provider.AddSamples(CreateAudio(1_000_000, Guid.NewGuid(), encoded));
+
+        var played = 0;
+        for (var i = 0; i < 100; i++)
+        {
+            using var frame = provider.Read(FrameDuration);
+            played += frame.Voice.Length;
+        }
+
+        Assert.AreEqual(2 * FrameSamples, played);
+    }
+
+    // It is somebody else's program that sends them.
+    [TestMethod]
+    public void Read_ABrokenPacketDoesNotThrowAndTheNextOnePlays()
+    {
+        var guid = Guid.NewGuid();
+        using var provider = new JitterBufferProviderInterface(Constants.OutputWaveFormat);
+        provider.AddSamples(CreateAudio(1, guid, [0x4B, 0xFF, 0xFF, 0xFF]));
+        provider.AddSamples(CreateAudio(2, guid, []));
+        for (var i = 0; i < 20; i++) provider.Read(TimeSpan.FromMilliseconds(10)).Dispose();
+
+        provider.AddSamples(CreateAudio(3, guid, EncodeFrame()));
+        using var frame = provider.Read(FrameDuration);
+        Assert.AreEqual(FrameSamples, frame.Voice.Length);
+    }
+
+    // Somebody leaves while talking. Without a lock this ends the whole test run with an access violation.
+    [TestMethod]
+    public void Dispose_WhileAnotherThreadReads()
+    {
+        var encoded = EncodeFrame();
+        for (var i = 0; i < 1000; i++)
+        {
+            var provider = new JitterBufferProviderInterface(Constants.OutputWaveFormat);
+            for (ulong packet = 1; packet < 10; packet++) provider.AddSamples(CreateAudio(packet, Guid.NewGuid(), encoded));
+            var reading = Task.Run(() =>
+            {
+                for (var read = 0; read < 40; read++) provider.Read(TimeSpan.FromMilliseconds(10)).Dispose();
+            });
+            Thread.SpinWait(20 + i * 37 % 4000);
+            provider.Dispose();
+            reading.Wait();
+        }
     }
 
     private static byte[] EncodeFrame()

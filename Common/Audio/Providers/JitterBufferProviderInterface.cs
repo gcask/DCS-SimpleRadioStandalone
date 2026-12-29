@@ -17,6 +17,12 @@ public sealed class JitterBufferProviderInterface : IDisposable
 
     public static readonly TimeSpan JITTER_MS = TimeSpan.FromMilliseconds(400);
 
+    // Silent for this long, the next packet starts afresh, whatever its number is.
+    private static readonly TimeSpan EndOfTransmission = TimeSpan.FromMilliseconds(400);
+
+    // Nobody loses this much and goes on in the same transmission. The numbers come from another player's program.
+    private const long LongestGapMs = 1000;
+
     private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
     private readonly ClientAudioJitter _jitter = new(Constants.OUTPUT_AUDIO_LENGTH_MS);
     private readonly OpusDecoder _decoder = OpusDecoder.Create(Constants.OUTPUT_SAMPLE_RATE, 1);
@@ -28,14 +34,13 @@ public sealed class JitterBufferProviderInterface : IDisposable
     private float[] _samples = new float[Constants.OUTPUT_SEGMENT_FRAMES];
     private int _buffered = 0;
 
-    private TransmissionDescriptor _descriptor = new();
+    private TransmissionDescriptor _descriptor = new() { Receivers = [] };
 
-    /// <summary>
-    /// Highest received timestamp.
-    /// Used to infer when the stream has most likely terminated.
-    /// </summary>
-    private double _lastAvailableTimestamp;
+    private TimeSpan _silence;
     private bool disposedValue;
+
+    // A client can leave while the sound thread decodes them. Freeing the decoder under it crashes the program.
+    private readonly Lock _decoderLock = new();
     private readonly Lock _lock = new();
 
     public JitterBufferProviderInterface(WaveFormat waveFormat)
@@ -47,19 +52,34 @@ public sealed class JitterBufferProviderInterface : IDisposable
 
     private static readonly ArrayPool<float> PCMPool = ArrayPool<float>.Shared;
 
-    ClientAudioJitter.Status Get(TimeSpan desired, out ClientAudioJitter.Packet packet)
+    /// <returns>False if there is nothing more to play now.</returns>
+    bool TryGet(TimeSpan desired, out ClientAudioJitter.Status status, out ClientAudioJitter.Packet packet)
     {
         lock (_lock)
         {
-            var status = _jitter.Get((int)desired.TotalMilliseconds, out packet);
+            // Asking an empty buffer moves its position on, away from what comes next.
+            if (_jitter.Gap is not { } gap)
+            {
+                status = default;
+                packet = null;
+                if (_silence < EndOfTransmission && _silence + desired >= EndOfTransmission) _jitter.Reset();
+                _silence += desired;
+                return false;
+            }
+
+            // The time that is missing has passed already, or is made up.
+            if (gap > LongestGapMs) _jitter.Skip(gap);
+            else if (gap > 0 && _silence > TimeSpan.Zero) _jitter.Skip(Math.Min(gap, (long)_silence.TotalMilliseconds));
+            _silence = TimeSpan.Zero;
+
+            status = _jitter.Get(Math.Max(1, (int)Math.Ceiling(desired.TotalMilliseconds)), out packet);
             _jitter.Tick();
-            return status;
+            return true;
         }
     }
 
     void Put(ClientAudioJitter.Packet packet)
     {
-        _lastAvailableTimestamp = Math.Max(_lastAvailableTimestamp, packet.timestamp);
         lock (_lock)
         {
             _jitter.Put(packet);
@@ -74,13 +94,14 @@ public sealed class JitterBufferProviderInterface : IDisposable
         while (totalDecoded < samples.Length)
         {
             Debug.Assert(_buffered == 0);
-            var wantStop = false;
 
             // If we're entering here, then we've drained any pending audio.
             // Hydrate from the jitter queue best we can.
             var destination = samples.Slice(totalDecoded);
             var desiredDuration = Constants.SamplesToTimeSpan(destination.Length, _decoder.OutputSamplingRate);
-            switch (Get(desiredDuration, out var packet))
+            if (!TryGet(desiredDuration, out var status, out var packet)) break;
+
+            switch (status)
             {
                 case ClientAudioJitter.Status.OK:
                     {
@@ -157,68 +178,58 @@ public sealed class JitterBufferProviderInterface : IDisposable
                     break;
                 case ClientAudioJitter.Status.Missing:
                     {
+                        // A later packet is waiting, or TryGet would have stopped.
                         var availableSamples = TimeSpan.FromMilliseconds(packet.span).TotalSamples(_decoder.OutputSamplingRate);
-                        // Starving if we are processing missed packets in the future.
-                        // TODO: We should account for network stability and predictability here as well.
-                        // For instance, if packets constantly arrive out of order we may want to give a better chance.
-                        wantStop = availableSamples == 0 || packet.timestamp > _lastAvailableTimestamp; // Actual starvation, nothing we can send.
-                        if (!wantStop)
+
+                        // Proper missing packet - need to tell the decoder.
+                        var frameSize = 0;
+                        foreach (var frameSpan in OpusDecoder.FrameSizes)
                         {
-                            // Proper missing packet - need to tell the decoder.
-                            var frameSize = 0;
-                            foreach (var frameSpan in OpusDecoder.FrameSizes)
+                            var frameSamples = frameSpan.TotalSamples(_decoder.OutputSamplingRate);
+                            if (availableSamples >= frameSamples)
                             {
-                                var frameSamples = frameSpan.TotalSamples(_decoder.OutputSamplingRate);
-                                if (availableSamples >= frameSamples)
-                                {
-                                    frameSize = frameSamples;
-                                    break;
-                                }
+                                frameSize = frameSamples;
+                                break;
+                            }
+                        }
+
+                        var remainingPostFrame = availableSamples - frameSize;
+                        if (availableSamples <= destination.Length)
+                        {
+                            // Everything fits.
+                            if (frameSize > 0)
+                            {
+                                // And we can notify the decoder.
+                                var decoded = _decoder.DecodeFloat(ReadOnlySpan<byte>.Empty, destination.Slice(0, frameSize));
+                                Debug.Assert(decoded == frameSize);
                             }
 
-                            var remainingPostFrame = availableSamples - frameSize;
-                            if (availableSamples <= destination.Length)
+                            // Zero out the remainder.
+                            destination.Slice(frameSize, remainingPostFrame).Clear();
+                            totalDecoded += availableSamples;
+                        }
+                        else
+                        {
+                            Debug.Assert(_buffered == 0);
+                            // Need to buffer the missing packet!
+                            if (_samples.Length < availableSamples)
                             {
-                                // Everything fits.
-                                if (frameSize > 0)
-                                {
-                                    // And we can notify the decoder.
-                                    var decoded = _decoder.DecodeFloat(ReadOnlySpan<byte>.Empty, destination.Slice(0, frameSize));
-                                    Debug.Assert(decoded == frameSize);
-                                }
-
-                                // Zero out the remainder.
-                                destination.Slice(frameSize, remainingPostFrame).Clear();
-                                totalDecoded += availableSamples;
+                                Array.Resize(ref _samples, availableSamples);
                             }
-                            else
+
+                            if (frameSize > 0)
                             {
-                                Debug.Assert(_buffered == 0);
-                                // Need to buffer the missing packet!
-                                if (_samples.Length < availableSamples)
-                                {
-                                    Array.Resize(ref _samples, availableSamples);
-                                }
-
-                                if (frameSize > 0)
-                                {
-                                    _buffered = _decoder.DecodeFloat(ReadOnlySpan<byte>.Empty, _samples.AsSpan(0, frameSize));
-                                    Debug.Assert(_buffered == frameSize);
-                                }
-
-                                _samples.AsSpan(frameSize, remainingPostFrame).Clear();
-                                _buffered += remainingPostFrame;
-                                var copied = DrainFromCache(destination);
-                                totalDecoded += copied;
+                                _buffered = _decoder.DecodeFloat(ReadOnlySpan<byte>.Empty, _samples.AsSpan(0, frameSize));
+                                Debug.Assert(_buffered == frameSize);
                             }
+
+                            _samples.AsSpan(frameSize, remainingPostFrame).Clear();
+                            _buffered += remainingPostFrame;
+                            var copied = DrainFromCache(destination);
+                            totalDecoded += copied;
                         }
                     }
                     break;
-            }
-
-            if (wantStop)
-            {
-                break;
             }
         }
 
@@ -228,8 +239,24 @@ public sealed class JitterBufferProviderInterface : IDisposable
     public JitterFrame Read(TimeSpan duration)
     {
         var pcmBuffer = new Helpers.PooledArray<float>(duration.TotalSamples(_decoder.OutputSamplingRate));
-        var decoded = Read(pcmBuffer.Span);
-        pcmBuffer.Length = decoded;
+        lock (_decoderLock)
+        {
+            try
+            {
+                pcmBuffer.Length = disposedValue ? 0 : Read(pcmBuffer.Span);
+            }
+            catch (Exception e)
+            {
+                // Somebody sends broken packets. An exception here would end playback for everyone else too.
+                Logger.Warn(e, "Unable to decode a voice");
+                pcmBuffer.Length = 0;
+                _buffered = 0;
+                lock (_lock)
+                {
+                    _jitter.Reset();
+                }
+            }
+        }
 
         return new()
         {
@@ -245,8 +272,9 @@ public sealed class JitterBufferProviderInterface : IDisposable
         //Debug.Assert(jitterBufferAudio.Audio.Length == Constants.OUTPUT_SEGMENT_FRAMES);
 
         // We cannot decode here since we may have out of order packets...
-        // TODO: try/catch.
         var duration = Constants.SamplesToTimeSpan(OpusPacket.GetSamplesCount(audio.EncodedAudio, _decoder.OutputSamplingRate), _decoder.OutputSamplingRate);
+        if (duration.TotalMilliseconds < 1) return; // Not Opus.
+
         var timestamp = (long)audio.PacketNumber * (long)duration.TotalMilliseconds;
         Put(new()
         {
@@ -274,7 +302,11 @@ public sealed class JitterBufferProviderInterface : IDisposable
         {
             if (disposing)
             {
-                _decoder.Dispose();
+                lock (_decoderLock)
+                {
+                    disposedValue = true;
+                    _decoder.Dispose();
+                }
             }
 
             disposedValue = true;
