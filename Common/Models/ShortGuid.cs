@@ -183,6 +183,26 @@ public struct ShortGuid
     #region Decode
 
     /// <summary>
+    ///     Decodes the given base64 string, for ids that come from other programs
+    /// </summary>
+    /// <param name="value">The base64 encoded string of a Guid</param>
+    /// <returns>False if it is not a Guid</returns>
+    public static bool TryDecode(string value, out Guid guid)
+    {
+        guid = Guid.Empty;
+        // 22 characters of base64 are the 16 bytes of a Guid.
+        if (value is not { Length: 22 }) return false;
+
+        Span<byte> buffer = stackalloc byte[18];
+        if (!Convert.TryFromBase64String(value.Replace("_", "/").Replace("-", "+") + "==", buffer, out var written) ||
+            written != 16)
+            return false;
+
+        guid = new Guid(buffer[..16]);
+        return true;
+    }
+
+    /// <summary>
     ///     Decodes the given base64 string
     /// </summary>
     /// <param name="value">The base64 encoded string of a Guid</param>
