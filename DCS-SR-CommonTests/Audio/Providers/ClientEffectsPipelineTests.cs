@@ -42,6 +42,29 @@ public class ClientEffectsPipelineTests
             profile.SetClientSettingBool(ProfileSettingsKeys.RadioBackgroundNoiseEffect, true);
         }
     }
+
+    [TestMethod]
+    public void AnAMCallDoesNotStartWithAClick()
+    {
+        var interference = ServerSettingsKeys.IRL_RADIO_RX_INTERFERENCE.ToString();
+        SyncedServerSettings.Instance.Decode(new Dictionary<string, string> { [interference] = "true" });
+        try
+        {
+            using var pipeline = new ClientEffectsPipeline();
+            for (var i = 0; i < 10; i++)
+            {
+                using var call = SilentCall();
+                var output = new float[BufferLength];
+                pipeline.ProcessSegments(output, [call], [], []);
+                Assert.IsLessThan(0.01f, output.Max(Math.Abs));
+            }
+        }
+        finally
+        {
+            SyncedServerSettings.Instance.Decode(new Dictionary<string, string> { [interference] = "false" });
+        }
+    }
+
     private static TransmissionFrame SilentCall(bool noAudioEffects = false)
     {
         var audio = new PooledArray<float>(BufferLength);

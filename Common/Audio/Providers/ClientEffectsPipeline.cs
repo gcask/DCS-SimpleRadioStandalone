@@ -65,6 +65,8 @@ namespace Ciribob.DCS.SimpleRadio.Standalone.Common.Audio.Providers
             CutoffFrequency = 10f, // Low enough to preserve slow beat tones.
         };
 
+        private bool amCarrierSettled;
+
         private readonly GainEffect gainEffect = new();
 
         public ClientEffectsPipeline()
@@ -331,6 +333,7 @@ namespace Ciribob.DCS.SimpleRadio.Standalone.Common.Audio.Providers
             if (amSignals.Count == 0)
             {
                 amDcBlocker.Reset();
+                amCarrierSettled = false;
                 return;
             }
 
@@ -424,6 +427,16 @@ namespace Ciribob.DCS.SimpleRadio.Standalone.Common.Audio.Providers
 
             // samples[n] = sqrt(samples[n])
             TensorPrimitives.Sqrt(demodulatedSamples.Span, demodulatedSamples.Span);
+
+            if (!amCarrierSettled)
+            {
+                // The carrier is a constant level. From one sample to the next that is a click at full volume,
+                // so let the filter get used to it before the call starts.
+                using var carrier = new PooledArray<float>(Constants.OUTPUT_SAMPLE_RATE / 4);
+                carrier.Span.Fill(demodulatedSamples.Span[0]);
+                amDcBlocker.Process(carrier.Span);
+                amCarrierSettled = true;
+            }
 
             amDcBlocker.Process(demodulatedSamples.Span);
 
